@@ -13,6 +13,7 @@ import (
 	"github.com/xssnick/tonutils-go/tl"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,7 @@ type adnlClient interface {
 type peerConn struct {
 	addr         unsafe.Pointer
 	channelId    string
+	initialized  chan struct{}
 	channel      *Channel
 	clientId     string
 	lastPacketAt int64
@@ -80,10 +82,9 @@ func (p *peerConn) SendNop(ctx context.Context) error {
 }
 
 type srvProcessor struct {
-	lastPacketAt int64
-	channel      *Channel
-	processor    func(buf []byte) error
-	closer       func()
+	channel   *Channel
+	processor func(buf []byte) error
+	closer    func()
 }
 
 type UDPPacket struct {
@@ -99,6 +100,7 @@ type Gateway struct {
 	processors   map[string]*srvProcessor
 	peers        map[string]*peerConn
 	pendingPeers *list.List
+	multipart    multipartReceiver
 
 	connHandler unsafe.Pointer // func(client Peer) error
 
@@ -125,7 +127,7 @@ func NewGatewayWithNetManager(key ed25519.PrivateKey, reader NetManager) *Gatewa
 		panic("key is nil")
 	}
 
-	id, err := tl.Hash(keys.PublicKeyED25519{Key: key.Public().(ed25519.PublicKey)})
+	id, err := tl.Hash(&keys.PublicKeyED25519{Key: key.Public().(ed25519.PublicKey)})
 	if err != nil {
 		panic(err)
 	}
@@ -264,17 +266,7 @@ func (g *Gateway) StartServer(listenAddr string, listenThreads ...int) (err erro
 		}
 	}
 
-	if err = g.reader.InitConnection(g, listenAddr); err != nil {
-		return err
-	}
-	g.started = true
-
-	go g.startOldPeersChecker()
-	for i := 0; i < threads; i++ {
-		go g.listen(g.GetID())
-	}
-
-	return nil
+	return g.startReceiving(listenAddr, threads)
 }
 
 func (g *Gateway) StartClient(listenThreads ...int) (err error) {
@@ -302,172 +294,347 @@ func (g *Gateway) StartClient(listenThreads ...int) (err error) {
 	}
 
 	// listen all addresses, port will be auto-chosen
-	if err = g.reader.InitConnection(g, ":"); err != nil {
+	return g.startReceiving(":", threads)
+}
+
+func (g *Gateway) startReceiving(addr string, threads int) error {
+	var roots chan *UDPPacket
+	var err error
+	if reader, ok := g.reader.(rootPacketManager); ok && threads > 1 {
+		roots = make(chan *UDPPacket, min(PacketsBufferSize, pendingRootPacketsPerPeer*threads))
+		err = reader.initWithRootPackets(g, addr, roots)
+	} else {
+		err = g.reader.InitConnection(g, addr)
+	}
+	if err != nil {
 		return err
 	}
 	g.started = true
 
 	go g.startOldPeersChecker()
-	for i := 0; i < threads; i++ {
-		go g.listen(g.GetID())
-	}
-
+	go func() {
+		input := g.reader.GetReaderChan(g)
+		for range threads {
+			go g.listenPackets(input, roots != nil)
+		}
+		if roots != nil {
+			g.listenRoots(roots, threads, pendingRootPacketsPerPeer)
+		}
+	}()
 	return nil
 }
 
-func (g *Gateway) listen(rootId []byte) {
-	ch := g.reader.GetReaderChan(g)
-	var pk *UDPPacket
+// A legacy NetManager supplies one shared stream. Preserve its independent
+// readers and wait only for a root identity's handlers to finish registering.
+// Native managers demultiplex root traffic at UDP receipt.
+func (g *Gateway) listenPackets(input <-chan *UDPPacket, channelsOnly bool) {
+	done := g.globalCtx.Done()
 	for {
-		if pk != nil {
-			g.reader.Free(pk)
-		}
-
 		select {
-		case <-g.globalCtx.Done():
+		case <-done:
 			return
-		case pk = <-ch:
-		}
-
-		if pk.n < 32 {
-			continue
-		}
-
-		buf := pk.data[:pk.n]
-		id := buf[:32]
-		buf = buf[32:]
-
-		if bytes.Equal(rootId, id) {
-			if len(buf) < 64 {
-				// too small packet
-				continue
+		case p, ok := <-input:
+			if !ok {
+				return
 			}
-
-			if Logger != nil {
-				Logger("[ADNL DEBUG] gateway root packet", "len", len(buf), "from", pk.from.String())
-			}
-
-			data, err := decodePacket(g.key, buf)
-			if err != nil {
-				if Logger != nil {
-					Logger("failed to decode packet:", err.Error())
+			if p.n >= 32 {
+				if !channelsOnly && bytes.Equal(g.id, p.data[:32]) {
+					g.processRootPacket(p)
+				} else {
+					g.processChannelPacket(p)
 				}
-				continue
 			}
+			g.reader.Free(p)
+		}
+	}
+}
 
-			packet, err := parsePacket(data)
-			if err != nil {
-				if Logger != nil {
-					Logger("failed to parse packet:", err.Error())
+// Publish jobs in UDP receipt order and verify their signatures in parallel.
+func (g *Gateway) listenRoots(input <-chan *UDPPacket, workers, perPeerLimit int) {
+	ordered := make(chan *rootWork, workers*2)
+	decrypt := make(chan *rootWork, workers)
+	go g.deliverOrderedRoots(ordered, workers, perPeerLimit)
+	for range workers {
+		go func() {
+			for job := range decrypt {
+				job.decoded = g.decryptRoot(job.wire)
+				close(job.ready)
+			}
+		}()
+	}
+	defer close(ordered)
+	defer close(decrypt)
+
+	done := g.globalCtx.Done()
+	for {
+		select {
+		case <-done:
+			return
+		case packet, ok := <-input:
+			if !ok {
+				return
+			}
+			job := &rootWork{wire: packet, ready: make(chan struct{})}
+			decrypt <- job
+			ordered <- job
+		}
+	}
+}
+
+type decodedRoot struct {
+	packet *PacketContent
+	peerID []byte
+	signer ed25519.PublicKey
+}
+
+type rootWork struct {
+	wire    *UDPPacket
+	decoded decodedRoot
+	ready   chan struct{}
+	next    *rootWork
+}
+
+// The outer encryption key changes on every datagram. Only the decrypted
+// signing identity is stable across packets and UDP endpoint changes.
+const pendingRootPacketsPerPeer = 256
+
+type rootQueue struct {
+	last   *rootWork
+	size   int
+	signer [ed25519.PublicKeySize]byte
+}
+
+func (g *Gateway) deliverOrderedRoots(ordered <-chan *rootWork, workers, perPeerLimit int) {
+	limit := perPeerLimit * workers
+	ready := make(chan *rootWork, limit)
+	finished := make(chan *rootWork, workers)
+	for range workers {
+		go func() {
+			for job := range ready {
+				if g.globalCtx.Err() == nil {
+					g.deliverRoot(job.wire, job.decoded)
 				}
+				finished <- job
+			}
+		}()
+	}
+
+	// Only this goroutine owns the queues. Keep at most one job for each
+	// signing identity on the worker pool, so a slow callback blocks neither
+	// unrelated identities nor the workers reading established channels.
+	peers := make(map[[32]byte]rootQueue)
+	pending := 0
+	for ordered != nil || pending > 0 {
+		select {
+		case job, open := <-ordered:
+			if !open {
+				ordered = nil
 				continue
 			}
-			if Logger != nil {
-				Logger(
-					"[ADNL DEBUG] gateway parsed root packet",
-					"from_full", packet.From != nil,
-					"from_short", packet.FromIDShort != nil,
-					"msgs", len(packet.Messages),
-					"seqno", packet.SeqnoValue(),
-					"confirm_seqno", packet.ConfirmSeqnoValue(),
-					"reinit", packet.ReinitDateValue(),
-					"dst_reinit", packet.DstReinitDateValue(),
-				)
+			<-job.ready
+			if job.decoded.packet == nil {
+				g.reader.Free(job.wire)
+				continue
 			}
+			id := [32]byte(job.decoded.peerID)
+			queue := peers[id]
+			if queue.size == perPeerLimit || pending == limit {
+				// UDP is best effort. Drop the newest root when its backlog is
+				// full so established traffic can keep using the shared reader.
+				putPacketContent(job.decoded.packet)
+				g.reader.Free(job.wire)
+				continue
+			}
+			signer := job.decoded.signer
+			if signer == nil {
+				// Decryption can finish before the earlier full-ID packet
+				// installs its peer. Its verified key is already in the FIFO.
+				if queue.size != 0 {
+					signer = queue.signer[:]
+				} else if peer := g.rootPeer(id[:]); peer != nil {
+					signer = peer.GetPubKey()
+				}
+				if job.decoded.packet.verifySignature(signer) != nil {
+					putPacketContent(job.decoded.packet)
+					g.reader.Free(job.wire)
+					continue
+				}
+			}
+			if queue.last == nil {
+				queue.signer = [ed25519.PublicKeySize]byte(signer)
+				ready <- job
+			} else {
+				queue.last.next = job
+			}
+			queue.last = job
+			queue.size++
+			peers[id] = queue
+			pending++
+		case job := <-finished:
+			id := [32]byte(job.decoded.peerID)
+			if job.next == nil {
+				delete(peers, id)
+			} else {
+				queue := peers[id]
+				queue.size--
+				peers[id] = queue
+				ready <- job.next
+			}
+			pending--
+			putPacketContent(job.decoded.packet)
+			g.reader.Free(job.wire)
+		}
+	}
+	close(ready)
+}
 
-			var (
-				cli     *peerConn
-				peerKey ed25519.PublicKey
-				peerId  []byte
+func (g *Gateway) processRootPacket(pk *UDPPacket) {
+	if decoded := g.decryptRoot(pk); decoded.packet != nil {
+		if decoded.signer != nil {
+			g.deliverRoot(pk, decoded)
+		}
+		putPacketContent(decoded.packet)
+	}
+}
+
+func (g *Gateway) decryptRoot(pk *UDPPacket) decodedRoot {
+	buf := pk.data[32:pk.n]
+	if len(buf) < 64 {
+		// too small packet
+		return decodedRoot{}
+	}
+
+	if Logger != nil {
+		Logger("[ADNL DEBUG] gateway root packet", "len", len(buf), "from", pk.from.String())
+	}
+
+	data, err := decodePacket(g.key, buf)
+	if err != nil {
+		if Logger != nil {
+			Logger("failed to decode packet:", err.Error())
+		}
+		return decodedRoot{}
+	}
+
+	packet := getPacketContent()
+	if err = parsePacketInto(packet, data); err != nil {
+		if Logger != nil {
+			Logger("failed to parse packet:", err.Error())
+		}
+		putPacketContent(packet)
+		return decodedRoot{}
+	}
+	if Logger != nil {
+		Logger(
+			"[ADNL DEBUG] gateway parsed root packet",
+			"from_full", packet.From != nil,
+			"from_short", packet.FromIDShort != nil,
+			"msgs", len(packet.Messages),
+			"seqno", packet.SeqnoValue(),
+			"confirm_seqno", packet.ConfirmSeqnoValue(),
+			"reinit", packet.ReinitDateValue(),
+			"dst_reinit", packet.DstReinitDateValue(),
+		)
+	}
+
+	var id []byte
+	var signer ed25519.PublicKey
+	switch {
+	case packet.From != nil:
+		id, err = tl.Hash(packet.From)
+		signer = packet.From.Key
+	case len(packet.FromIDShort) == 32:
+		id = packet.FromIDShort
+		if peer := g.rootPeer(id); peer != nil {
+			signer = peer.GetPubKey()
+		}
+	default:
+		putPacketContent(packet)
+		return decodedRoot{}
+	}
+	if err == nil && signer != nil {
+		err = packet.verifySignature(signer)
+	}
+	if err != nil {
+		if Logger != nil {
+			Logger("invalid root packet identity:", err.Error())
+		}
+		putPacketContent(packet)
+		return decodedRoot{}
+	}
+	return decodedRoot{packet: packet, peerID: id, signer: signer}
+}
+
+func (g *Gateway) rootPeer(id []byte) *peerConn {
+	g.mx.RLock()
+	defer g.mx.RUnlock()
+	return g.peers[string(id)]
+}
+
+func (g *Gateway) deliverRoot(pk *UDPPacket, root decodedRoot) {
+	packet, peerId := root.packet, root.peerID
+	var cli *peerConn
+	if packet.From == nil {
+		cli = g.rootPeer(peerId)
+		if cli == nil {
+			return
+		}
+		atomic.StoreInt64(&cli.lastPacketAt, time.Now().UnixNano())
+		cli.checkUpdateAddr(pk.from)
+	} else {
+		var err error
+		cli, err = g.registerClient(pk.from, packet.From.Key, string(peerId))
+		if err != nil {
+			if Logger != nil {
+				Logger("failed to register client:", err.Error())
+			}
+			return
+		}
+	}
+	if cli.initialized != nil {
+		select {
+		case <-cli.initialized:
+		case <-cli.GetCloserCtx().Done():
+			return
+		}
+		if cli.GetCloserCtx().Err() != nil {
+			return
+		}
+	}
+	cli.client.noteInboundPacket(pk.n)
+	if err := cli.client.processPacket(packet, false); err != nil {
+		cli.client.noteInboundError(time.Now())
+		if Logger != nil {
+			Logger("failed to process ADNL packet", "peer", hex.EncodeToString(peerId), "from", pk.from.String(), "error", err.Error())
+		}
+	}
+}
+
+func (g *Gateway) processChannelPacket(pk *UDPPacket) {
+	id, buf := pk.data[:32], pk.data[32:pk.n]
+	g.mx.RLock()
+	proc := g.processors[*(*string)(unsafe.Pointer(&id))]
+	g.mx.RUnlock()
+
+	if proc == nil {
+		if Logger != nil {
+			Logger(
+				"failed to find ADNL channel processor",
+				"id", hex.EncodeToString(id),
+				"from", pk.from.String(),
 			)
-			if packet.From != nil {
-				peerKey = append(ed25519.PublicKey(nil), packet.From.Key...)
-				peerId, err = tl.Hash(keys.PublicKeyED25519{Key: peerKey})
-				if err != nil {
-					if Logger != nil {
-						Logger("invalid peer id, err:", err.Error())
-					}
-					continue
-				}
-			} else if packet.FromIDShort != nil {
-				peerId = append([]byte(nil), packet.FromIDShort...)
-
-				g.mx.RLock()
-				cli = g.peers[*(*string)(unsafe.Pointer(&peerId))]
-				g.mx.RUnlock()
-				if cli == nil {
-					continue
-				}
-
-				peerKey = cli.client.GetPubKey()
-				if len(peerKey) != ed25519.PublicKeySize {
-					continue
-				}
-			} else {
-				continue
-			}
-
-			if err = packet.verifySignature(peerKey); err != nil {
-				if Logger != nil {
-					Logger("failed to verify packet signature:", err.Error())
-				}
-				continue
-			}
-
-			if cli == nil {
-				cli, err = g.registerClient(pk.from, peerKey, string(peerId))
-				if err != nil {
-					if Logger != nil {
-						Logger("failed to register client:", err.Error())
-					}
-					continue
-				}
-			} else {
-				atomic.StoreInt64(&cli.lastPacketAt, time.Now().UnixNano())
-				cli.checkUpdateAddr(pk.from)
-			}
-			cli.client.noteInboundPacket(pk.n)
-
-			err = cli.client.processPacket(packet, false)
-			if err != nil {
-				cli.client.noteInboundError(time.Now())
-				if Logger != nil {
-					Logger("failed to process ADNL packet",
-						"peer", hex.EncodeToString(peerId),
-						"from", pk.from.String(),
-						"error", err.Error())
-				}
-				continue
-			}
-
-			continue
 		}
+		return
+	}
 
-		g.mx.RLock()
-		proc := g.processors[*(*string)(unsafe.Pointer(&id))]
-		g.mx.RUnlock()
-
-		if proc == nil {
-			if Logger != nil {
-				Logger(
-					"failed to find ADNL channel processor",
-					"id", hex.EncodeToString(id),
-					"from", pk.from.String(),
-				)
-			}
-			continue
-		}
-
-		atomic.StoreInt64(&proc.lastPacketAt, time.Now().Unix())
-		if err := proc.processor(buf); err != nil {
-			if Logger != nil {
-				Logger(
-					"failed to process ADNL channel packet",
-					"id", hex.EncodeToString(id),
-					"from", pk.from.String(),
-					"error", err.Error(),
-				)
-			}
+	if err := proc.processor(buf); err != nil {
+		if Logger != nil {
+			Logger(
+				"failed to process ADNL channel packet",
+				"id", hex.EncodeToString(id),
+				"from", pk.from.String(),
+				"error", err.Error(),
+			)
 		}
 	}
 }
@@ -475,7 +642,7 @@ func (g *Gateway) listen(rootId []byte) {
 func (p *peerConn) checkUpdateAddr(addr net.Addr) {
 	// we use atomic to safely swap address without lock, in case of change
 	currentAddr := *(*net.Addr)(atomic.LoadPointer(&p.addr))
-	if currentAddr.String() != addr.String() {
+	if addr != nil && (currentAddr == nil || currentAddr.String() != addr.String()) {
 		atomic.StorePointer(&p.addr, unsafe.Pointer(&addr))
 	}
 }
@@ -545,42 +712,120 @@ func closePeers(peers []*peerConn) {
 	}
 }
 
+// MaxIdlePeerPairs bounds how many idle peer pairs the gateway keeps alive,
+// mirroring the C++ reference (MAX_IDLE_PEER_PAIRS). Idle pairs above the
+// bound are closed oldest-first; pairs with recent traffic are never touched.
+// It is read unsynchronized by the idle checker of every started gateway, on
+// every tick, so assigning it once at process startup is safe and writing it
+// while any gateway is running is a data race.
+var MaxIdlePeerPairs = 2048
+
+// IdlePeerPairTimeout is how long a pair must stay quiet in BOTH directions
+// before it counts as idle, mirroring the C++ MARK_IDLE_TIMEOUT. Like
+// MaxIdlePeerPairs it is read unsynchronized by the idle checker of every
+// started gateway, on every tick: set it before starting gateways, writing it
+// while any gateway is running is a data race.
+// The previous behavior closed the whole peer once its channel saw no inbound
+// packets for 10 minutes — even while we kept sending to it — which
+// black-holed everything the remote later pushed into the dead channel until
+// its own reinit noticed the silence (~15s of loss per victim).
+var IdlePeerPairTimeout = 130 * time.Second
+
 func (g *Gateway) startOldPeersChecker() {
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
+	parts := time.NewTicker(multipartSweepInterval)
+	defer parts.Stop()
 
 	for {
 		select {
 		case <-g.globalCtx.Done():
 			return
+		case now := <-parts.C:
+			g.multipart.expire(now)
+			continue
 		case <-t.C:
 		}
 
 		now := time.Now()
 
-		var prc []*srvProcessor
-		var peers []*peerConn
 		g.mx.Lock()
-		for k, pr := range g.processors {
-			if now.Unix()-atomic.LoadInt64(&pr.lastPacketAt) > 10*60 {
-				prc = append(prc, pr)
-				delete(g.processors, k)
-
-				if g.onChannelClose != nil {
-					g.onChannelClose(k)
-				}
-			}
+		snapshot := make([]*peerConn, 0, len(g.peers))
+		for _, peer := range g.peers {
+			snapshot = append(snapshot, peer)
 		}
-		peers = g.collectIdlePendingPeersLocked(now.UnixNano())
+		pending := g.collectIdlePendingPeersLocked(now.UnixNano())
 		g.mx.Unlock()
 
-		if len(prc) > 0 {
-			for _, pr := range prc {
-				pr.closer()
-			}
-		}
-		closePeers(peers)
+		closePeers(pending)
+		closePeers(g.collectIdlePeerPairs(snapshot, now))
 	}
+}
+
+type idlePeerPair struct {
+	peer       *peerConn
+	lastActive time.Time
+}
+
+// collectIdlePeerPairs removes and returns the pairs to close: pairs quiet in
+// both directions for IdlePeerPairTimeout, oldest first, and only the
+// excess above MaxIdlePeerPairs. Stats are read outside the gateway lock, so
+// each victim is re-checked for identity before removal.
+func (g *Gateway) collectIdlePeerPairs(snapshot []*peerConn, now time.Time) []*peerConn {
+	limit := MaxIdlePeerPairs
+	if limit <= 0 || len(snapshot) <= limit {
+		return nil
+	}
+
+	cutoff := now.Add(-IdlePeerPairTimeout)
+	idle := make([]idlePeerPair, 0, len(snapshot)-limit)
+	for _, peer := range snapshot {
+		stats := peer.client.Stats()
+		lastActive := stats.CreatedAt
+		if stats.Inbound.LastPacketAt.After(lastActive) {
+			lastActive = stats.Inbound.LastPacketAt
+		}
+		if stats.Outbound.LastPacketAt.After(lastActive) {
+			lastActive = stats.Outbound.LastPacketAt
+		}
+		if lastActive.After(cutoff) {
+			continue
+		}
+		idle = append(idle, idlePeerPair{peer: peer, lastActive: lastActive})
+	}
+
+	victims := selectIdlePeerPairVictims(idle, limit)
+	if len(victims) == 0 {
+		return nil
+	}
+
+	dropped := victims[:0]
+	g.mx.Lock()
+	for _, victim := range victims {
+		if g.dropPeerLocked(victim) {
+			dropped = append(dropped, victim)
+		}
+	}
+	g.mx.Unlock()
+	return dropped
+}
+
+// selectIdlePeerPairVictims keeps up to limit idle pairs and returns the rest,
+// oldest first.
+func selectIdlePeerPairVictims(idle []idlePeerPair, limit int) []*peerConn {
+	excess := len(idle) - limit
+	if excess <= 0 {
+		return nil
+	}
+
+	sort.Slice(idle, func(i, j int) bool {
+		return idle[i].lastActive.Before(idle[j].lastActive)
+	})
+	victims := make([]*peerConn, 0, excess)
+	for _, candidate := range idle[:excess] {
+		victims = append(victims, candidate.peer)
+	}
+	return victims
 }
 
 func (g *Gateway) GetActivePeers() []Peer {
@@ -596,13 +841,21 @@ func (g *Gateway) GetActivePeers() []Peer {
 }
 
 func (g *Gateway) registerClient(addr net.Addr, key ed25519.PublicKey, id string) (*peerConn, error) {
-	if a, ok := addr.(*net.UDPAddr); !ok {
-		return nil, fmt.Errorf("invalid address type")
-	} else if a.IP == nil || a.IP.IsUnspecified() {
-		return nil, fmt.Errorf("zero address is invalid")
+	if addr != nil {
+		a, ok := addr.(*net.UDPAddr)
+		if !ok {
+			return nil, fmt.Errorf("invalid address type")
+		}
+		if a.IP == nil || a.IP.IsUnspecified() {
+			return nil, fmt.Errorf("zero address is invalid")
+		}
 	}
 
 	g.mx.Lock()
+	if g.globalCtx.Err() != nil {
+		g.mx.Unlock()
+		return nil, net.ErrClosed
+	}
 	now := time.Now().UnixNano()
 	peer := g.peers[id]
 	if peer != nil {
@@ -623,14 +876,16 @@ func (g *Gateway) registerClient(addr net.Addr, key ed25519.PublicKey, id string
 
 	a := g.initADNL()
 
-	peerId, err := tl.Hash(keys.PublicKeyED25519{Key: key})
+	peerId, err := tl.Hash(&keys.PublicKeyED25519{Key: key})
 	if err != nil {
 		g.mx.Unlock()
 		return nil, err
 	}
 
 	a.peerID = peerId
-	a.peerKey = key
+	// Parsed inbound public keys may borrow the UDP buffer. Retain a key only
+	// when establishing a peer, before the datagram returns to the reader.
+	a.peerKey = append(ed25519.PublicKey(nil), key...)
 	a.peerKeyX25519, err = keys.Ed25519PubToX25519(key)
 	if err != nil {
 		g.mx.Unlock()
@@ -639,9 +894,14 @@ func (g *Gateway) registerClient(addr net.Addr, key ed25519.PublicKey, id string
 
 	a.SetAddresses(addrList)
 
-	a.addr = addr.String()
+	if addr != nil {
+		a.addr = addr.String()
+	}
 	a.writer = newWriter(func(p []byte, deadline time.Time) (err error) {
 		currentAddr := *(*net.Addr)(atomic.LoadPointer(&peer.addr))
+		if currentAddr == nil {
+			return ErrNoUDPAddress
+		}
 		return g.write(currentAddr, p)
 	}, a.Close)
 	peer.client = a
@@ -676,10 +936,9 @@ func (g *Gateway) registerClient(addr net.Addr, key ed25519.PublicKey, id string
 			}
 		}
 		g.processors[chID] = &srvProcessor{
-			processor:    ch.process,
-			channel:      ch,
-			lastPacketAt: time.Now().Unix(),
-			closer:       ch.adnl.Close,
+			processor: ch.process,
+			channel:   ch,
+			closer:    ch.adnl.Close,
 		}
 		if closedOld && g.onChannelClose != nil {
 			g.onChannelClose(oldId)
@@ -712,6 +971,10 @@ func (g *Gateway) registerClient(addr net.Addr, key ed25519.PublicKey, id string
 	}
 
 	connHandler := atomic.LoadPointer(&g.connHandler)
+	if connHandler != nil {
+		peer.initialized = make(chan struct{})
+		defer close(peer.initialized)
+	}
 	g.mx.Unlock()
 	closePeers(evicted)
 
@@ -729,6 +992,20 @@ func (g *Gateway) registerClient(addr net.Addr, key ed25519.PublicKey, id string
 	return peer, nil
 }
 
+// ErrNoUDPAddress is returned by an ADNL send to a peer registered by key alone.
+var ErrNoUDPAddress = errors.New("ADNL peer has no UDP address")
+
+// RegisterClientIdentity binds overlay handlers to a peer whose announcement
+// lists only QUIC endpoints. RegisterClient or authenticated inbound traffic
+// can attach a UDP endpoint later without replacing these handlers.
+func (g *Gateway) RegisterClientIdentity(key ed25519.PublicKey) (Peer, error) {
+	id, err := tl.Hash(&keys.PublicKeyED25519{Key: key})
+	if err != nil {
+		return nil, err
+	}
+	return g.registerClient(nil, key, string(id))
+}
+
 func (g *Gateway) RegisterClient(addr string, key ed25519.PublicKey) (Peer, error) {
 	pAddr, err := netip.ParseAddrPort(addr)
 	if err != nil {
@@ -736,7 +1013,7 @@ func (g *Gateway) RegisterClient(addr string, key ed25519.PublicKey) (Peer, erro
 	}
 	udpAddr := net.UDPAddrFromAddrPort(pAddr)
 
-	clientId, err := tl.Hash(keys.PublicKeyED25519{Key: key})
+	clientId, err := tl.Hash(&keys.PublicKeyED25519{Key: key})
 	if err != nil {
 		return nil, err
 	}
@@ -751,6 +1028,7 @@ func (g *Gateway) SetConnectionHandler(handler func(client Peer) error) {
 func (g *Gateway) Close() error {
 	g.mx.Lock()
 	g.globalCtxCancel()
+	g.multipart.close()
 
 	peers := make([]*peerConn, 0, len(g.peers))
 	for _, peer := range g.peers {
@@ -818,7 +1096,11 @@ func (p *peerConn) SetDisconnectHandler(handler func(addr string, key ed25519.Pu
 	p.client.SetDisconnectHandler(func(addr string, key ed25519.PublicKey) {
 		p.server.mx.Lock()
 		p.server.removePendingPeerLocked(p)
-		delete(p.server.peers, p.clientId)
+		// A reconnected peer registers a fresh peerConn under the same client
+		// id; a late disconnect of the old one must not remove the live entry.
+		if p.server.peers[p.clientId] == p {
+			delete(p.server.peers, p.clientId)
+		}
 		if p.channelId != "" && p.channel != nil {
 			processor := p.server.processors[p.channelId]
 			ok := processor != nil && processor.channel == p.channel
@@ -834,13 +1116,24 @@ func (p *peerConn) SetDisconnectHandler(handler func(addr string, key ed25519.Pu
 		if handler != nil {
 			// run it async to avoid potential deadlock issues in user code
 			// in case closed under lock, and the same lock is used in handler
-			go handler(addr, key)
+			go handler(p.RemoteAddr(), key)
 		}
 	})
 }
 
 func (p *peerConn) SendCustomMessage(ctx context.Context, req tl.Serializable) error {
 	return p.client.SendCustomMessage(ctx, req)
+}
+
+// SendPreparedCustomMessage forwards a prepared message to the underlying
+// ADNL. There is no way to deliver an already framed adnl.message.custom
+// through SendCustomMessage, so a client without the prepared path is an
+// error rather than a fallback.
+func (p *peerConn) SendPreparedCustomMessage(ctx context.Context, msg *PreparedCustomMessage) error {
+	if sender, ok := p.client.(PreparedCustomMessageSender); ok {
+		return sender.SendPreparedCustomMessage(ctx, msg)
+	}
+	return ErrPreparedCustomMessageUnsupported
 }
 
 func (p *peerConn) GetQueryHandler() func(msg *MessageQuery) error {
@@ -856,13 +1149,15 @@ func (p *peerConn) Answer(ctx context.Context, queryID []byte, result tl.Seriali
 }
 
 func (p *peerConn) RemoteAddr() string {
+	if stored := atomic.LoadPointer(&p.addr); stored != nil {
+		if addr := *(*net.Addr)(stored); addr != nil {
+			return addr.String()
+		}
+		return ""
+	}
 	return p.client.RemoteAddr()
 }
 
 func (p *peerConn) Close() {
 	p.client.Close()
-}
-
-func (p *peerConn) processPacket(packet *PacketContent, fromChannel bool) (err error) {
-	return p.client.processPacket(packet, fromChannel)
 }

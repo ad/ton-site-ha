@@ -1,7 +1,6 @@
 package cell
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"runtime"
@@ -17,6 +16,95 @@ import (
 type decompressDeferredHasher struct {
 	cells       []*Cell
 	presetLevel []bool
+}
+
+// Higher-level decompressed cells need immutable payload, metadata and extra
+// hashes for the same lifetime. Keeping those in one object removes two tiny
+// allocations per cell without bloating the overwhelmingly common level-0
+// layout used by normal builders and BoC parsing.
+type decompressedCellWithMeta struct {
+	c      Cell
+	meta   cellMeta
+	hashes [3]Hash
+}
+
+type decompressedCellWithMetaBuf24 struct {
+	c      Cell
+	meta   cellMeta
+	hashes [3]Hash
+	buf    [24]byte
+}
+
+type decompressedCellWithMetaBuf56 struct {
+	c      Cell
+	meta   cellMeta
+	hashes [3]Hash
+	buf    [56]byte
+}
+
+type decompressedCellWithMetaBuf128 struct {
+	c      Cell
+	meta   cellMeta
+	hashes [3]Hash
+	buf    [maxCellDataBytes]byte
+}
+
+func decompressedCellNeedsExtraHashes(builder *Builder, special bool) bool {
+	refs := builder.rawRefs()
+	if !special {
+		return ordinaryLevelMask(refs).Mask != 0
+	}
+	if builder.bitsSz < 8 {
+		return false
+	}
+
+	switch Type(builder.data[0]) {
+	case MerkleProofCellType:
+		return len(refs) == 1 && refs[0] != nil && refs[0].getLevelMask().Mask>>1 != 0
+	case MerkleUpdateCellType:
+		return len(refs) == 2 && refs[0] != nil && refs[1] != nil &&
+			(refs[0].getLevelMask().Mask|refs[1].getLevelMask().Mask)>>1 != 0
+	default:
+		return false
+	}
+}
+
+func buildDecompressedCellShell(builder *Builder, special bool) (*Cell, error) {
+	if !decompressedCellNeedsExtraHashes(builder, special) {
+		return buildCellShellFromBuilder(builder, special)
+	}
+
+	usedBytes := builder.usedBytes()
+	var c *Cell
+	var meta *cellMeta
+	var hashes *[3]Hash
+	switch {
+	case usedBytes == 0:
+		x := new(decompressedCellWithMeta)
+		c, meta, hashes = &x.c, &x.meta, &x.hashes
+	case usedBytes <= 24:
+		x := new(decompressedCellWithMetaBuf24)
+		copy(x.buf[:], builder.data[:usedBytes])
+		x.c.data = x.buf[:usedBytes:usedBytes]
+		c, meta, hashes = &x.c, &x.meta, &x.hashes
+	case usedBytes <= 56:
+		x := new(decompressedCellWithMetaBuf56)
+		copy(x.buf[:], builder.data[:usedBytes])
+		x.c.data = x.buf[:usedBytes:usedBytes]
+		c, meta, hashes = &x.c, &x.meta, &x.hashes
+	default:
+		x := new(decompressedCellWithMetaBuf128)
+		copy(x.buf[:], builder.data[:usedBytes])
+		x.c.data = x.buf[:usedBytes:usedBytes]
+		c, meta, hashes = &x.c, &x.meta, &x.hashes
+	}
+
+	meta.extraHashes = hashes
+	c.meta = meta
+	if err := fillCellShell(c, builder.rawRefs(), builder, special); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 const decompressParallelHashMinWave = 128
@@ -39,7 +127,7 @@ func (d *decompressDeferredHasher) finalizeFromBuilder(builder *Builder, special
 		}
 	}
 
-	c, err := buildCellShellFromBuilder(builder, special)
+	c, err := buildDecompressedCellShell(builder, special)
 	if err != nil {
 		return nil, err
 	}
@@ -96,12 +184,12 @@ func (d *decompressDeferredHasher) flush() error {
 	}
 
 	var firstErr atomic.Pointer[error]
-	compute := func(idx int32) {
+	compute := func(idx int32, buf *cellHashBuf) {
 		var err error
 		if d.presetLevel[idx] {
-			err = d.cells[idx].calculateHashesPresetLevel0()
+			err = d.cells[idx].calculateHashesPresetLevel0(buf)
 		} else {
-			err = d.cells[idx].calculateHashes()
+			err = d.cells[idx].calculateHashesWith(buf)
 		}
 		if err != nil {
 			// copy to a fresh variable so only the failure path allocates
@@ -110,6 +198,7 @@ func (d *decompressDeferredHasher) flush() error {
 		}
 	}
 
+	var buf cellHashBuf
 	for depth := 0; depth <= maxCellDepth; depth++ {
 		wave := ordered[counts[depth]:counts[depth+1]]
 		if len(wave) == 0 {
@@ -118,7 +207,7 @@ func (d *decompressDeferredHasher) flush() error {
 
 		if workers <= 1 || len(wave) < decompressParallelHashMinWave {
 			for _, idx := range wave {
-				compute(idx)
+				compute(idx, &buf)
 			}
 		} else {
 			chunk := (len(wave) + workers - 1) / workers
@@ -131,8 +220,9 @@ func (d *decompressDeferredHasher) flush() error {
 				wg.Add(1)
 				go func(part []int32) {
 					defer wg.Done()
+					var buf cellHashBuf
 					for _, idx := range part {
-						compute(idx)
+						compute(idx, &buf)
 					}
 				}(wave[start:end])
 			}
@@ -187,7 +277,7 @@ func presetDeferredDepths(c *Cell) error {
 // calculateHashesPresetLevel0 computes hashes for significant levels >= 1 of
 // an ordinary cell whose level-0 hash and depth were copied from an equal
 // already-hashed cell (the previous-state cell it was rebuilt from).
-func (c *Cell) calculateHashesPresetLevel0() error {
+func (c *Cell) calculateHashesPresetLevel0(buf *cellHashBuf) error {
 	levelMask := c.getLevelMask()
 	level := levelMask.GetLevel()
 	refCnt := c.refsCount()
@@ -197,7 +287,7 @@ func (c *Cell) calculateHashesPresetLevel0() error {
 		meta.extraHashes = new([3]Hash)
 	}
 
-	var hashBuf [2 + maxCellDataBytes + (4 * depthSize) + (4 * hashSize)]byte
+	hashBuf := buf[:]
 
 	hashIndex := 1
 	for levelIndex := 1; levelIndex <= level; levelIndex++ {
@@ -232,7 +322,8 @@ func (c *Cell) calculateHashesPresetLevel0() error {
 		}
 
 		c.setDepthAt(hashIndex, depth)
-		sum := sha256.Sum256(hashBuf[:bufPos])
+		var sum Hash
+		sumSHA256Padded(&sum, hashBuf, bufPos)
 		c.setHashAt(hashIndex, sum[:])
 		hashIndex++
 	}
@@ -453,6 +544,8 @@ func serializeDecompressedGraph(g *decompressedBOCGraph, opts BOCSerializeOption
 		s.roots[i] = bocRoot{cell: g.nodes[rootIdx], idx: idx}
 	}
 
+	// Import is complete; the graph-to-list map can now hold the wire order.
+	s.wireOrder = listPos[:s.cellCount]
 	s.reorderCells()
 	if s.cellCount == 0 {
 		return nil, fmt.Errorf("no cells to serialize")
