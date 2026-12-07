@@ -12,10 +12,7 @@ import (
 // value to always finalize sequentially.
 var ParallelBOCMinCells = 16384
 
-const (
-	bocFinalizeWaveMinParallel = 1024
-	bocFinalizeChunkSize       = 1024
-)
+const bocFinalizeMinCellsPerWorker = 128
 
 func finalizeParsedCells(cells []Cell, rootsIndex []uint32, stored []storedHashesDepths, options BOCParseOptions) ([]*Cell, []Cell, error) {
 	prewireParsedExtraHashes(cells)
@@ -41,8 +38,28 @@ func finalizeParsedCells(cells []Cell, rootsIndex []uint32, stored []storedHashe
 // that will need it in two batch allocations instead of two small allocations
 // per cell during hash finalization. Pruned cells keep higher-level hashes in
 // their payload and never use the extra storage.
+//
+// The storage is packed. A cell with level mask m computes popcount(m)+1
+// hashes and keeps the ones above level 0 in extraHashes, so it uses exactly
+// popcount(m) of the three slots — one for the level-1 cells that make up the
+// entire spine of a Merkle proof. Each cell's extraHashes therefore points at
+// a window of one shared slab that is precisely that long, rather than at its
+// own [3]Hash: the windows overlap in the type of the pointer but never in the
+// bytes a cell touches. That holds because every reader and writer of the
+// slots derives its index from the cell's own level mask, which the parser set
+// from the descriptor byte and finalization never changes: calculateHashes and
+// applyTrustedStoredHashesDepths write slots 0..popcount(m)-1 and getHash reads
+// the same range (applyTrustedStoredHashesDepths writes only hash0 on a pruned
+// cell, and a pruned cell gets no window here). The two spare trailing slots
+// keep the *[3]Hash conversion of the last window inside the slab. Copies of a
+// cell's metadata — cloneCellMeta, CloneDetached, the merkle-update tables —
+// read a window whole, and what they read past the cell's own slots is bytes
+// they never look at again by the same index rule.
+//
+// Measured on a received mainnet candidate (23k cells, 15k of them above
+// level 0), the slab is 0.5 MB instead of 1.4 MB.
 func prewireParsedExtraHashes(cells []Cell) {
-	extra := 0
+	extra, slots := 0, 0
 	for i := range cells {
 		c := &cells[i]
 		if c.flags&cellFlagLevelMaskMask == 0 {
@@ -50,6 +67,7 @@ func prewireParsedExtraHashes(cells []Cell) {
 		}
 		if c.resolveType() != PrunedCellType {
 			extra++
+			slots += c.getLevelMask().getHashIndex()
 		}
 	}
 	if extra == 0 {
@@ -57,26 +75,46 @@ func prewireParsedExtraHashes(cells []Cell) {
 	}
 
 	metas := make([]cellMeta, extra)
-	hashes := make([][3]Hash, extra)
-	k := 0
+	hashes := make([]Hash, slots+extraHashWindowSpare)
+	k, off := 0, 0
 	for i := range cells {
 		c := &cells[i]
 		if c.flags&cellFlagLevelMaskMask == 0 || c.GetType() == PrunedCellType {
 			continue
 		}
-		metas[k].extraHashes = &hashes[k]
+		metas[k].extraHashes = extraHashWindow(hashes, off)
 		c.meta = &metas[k]
+		off += c.getLevelMask().getHashIndex()
 		k++
 	}
 }
 
-func finalizeParsedCell(c *Cell, storedMeta *storedHashesDepths, options BOCParseOptions) error {
+// extraHashWindowSpare is how many slots a packed extra-hash slab carries past
+// its last window, so that the window can be viewed as a *[3]Hash whatever its
+// real length. A level mask is at most three bits, so a window is at most
+// three slots and needs at most two of slack.
+const extraHashWindowSpare = 2
+
+// extraHashWindow is the *[3]Hash view of the packed window starting at off.
+// The slab must extend at least three slots past off; see extraHashWindowSpare.
+func extraHashWindow(slab []Hash, off int) *[3]Hash {
+	return (*[3]Hash)(slab[off : off+3])
+}
+
+// extraHashSlots is how many of a cell's extraHashes slots it uses: one per
+// significant level above zero. It is the window length of the packed layout
+// and the number of slots a copy of the metadata has to carry over.
+func (c *Cell) extraHashSlots() int {
+	return c.getLevelMask().getHashIndex()
+}
+
+func finalizeParsedCell(c *Cell, storedMeta *storedHashesDepths, options BOCParseOptions, buf *cellHashBuf) error {
 	if options.TrustedHashes && storedMeta != nil {
 		if err := applyTrustedStoredHashesDepths(c, *storedMeta); err != nil {
 			return err
 		}
 	} else {
-		if err := c.calculateHashes(); err != nil {
+		if err := c.calculateHashesWith(buf); err != nil {
 			return err
 		}
 		if storedMeta != nil {
@@ -85,13 +123,11 @@ func finalizeParsedCell(c *Cell, storedMeta *storedHashesDepths, options BOCPars
 			}
 		}
 	}
-	if c.IsSpecial() {
-		return validateLoadedCell(c)
-	}
-	return nil
+	return validateLoadedCell(c)
 }
 
 func finalizeCellsSequential(cells []Cell, stored []storedHashesDepths, options BOCParseOptions) error {
+	var buf cellHashBuf
 	storedIdx := len(stored) - 1
 	for idx := len(cells) - 1; idx >= 0; idx-- {
 		var storedMeta *storedHashesDepths
@@ -99,7 +135,7 @@ func finalizeCellsSequential(cells []Cell, stored []storedHashesDepths, options 
 			storedMeta = &stored[storedIdx]
 			storedIdx--
 		}
-		if err := finalizeParsedCell(&cells[idx], storedMeta, options); err != nil {
+		if err := finalizeParsedCell(&cells[idx], storedMeta, options, &buf); err != nil {
 			return fmt.Errorf("invalid cell #%d: %w", idx, err)
 		}
 	}
@@ -136,8 +172,8 @@ func finalizeCellsParallel(cells []Cell, stored []storedHashesDepths, options BO
 
 	return runCellWavesParallel(len(cells), int(maxHeight), runtime.GOMAXPROCS(0),
 		func(i int) uint16 { return cells[i].depth0 },
-		func(idx int) error {
-			if err := finalizeParsedCell(&cells[idx], storedMetaFor(stored, idx), options); err != nil {
+		func(idx int, buf *cellHashBuf) error {
+			if err := finalizeParsedCell(&cells[idx], storedMetaFor(stored, idx), options, buf); err != nil {
 				return fmt.Errorf("invalid cell #%d: %w", idx, err)
 			}
 			return nil
@@ -147,14 +183,17 @@ func finalizeCellsParallel(cells []Cell, stored []storedHashesDepths, options BO
 // runCellWavesParallel runs fn for every index in [0, n) wave by wave in
 // increasing height order: indexes of the same height run concurrently while
 // all lower waves are guaranteed to be finished. heightAt is fully consumed
-// before the first fn call.
-func runCellWavesParallel(n, maxHeight, workers int, heightAt func(i int) uint16, fn func(idx int) error) error {
+// before the first fn call. Every worker passes fn its own hash preimage
+// scratch, reused across the cells it processes.
+func runCellWavesParallel(n, maxHeight, workers int, heightAt func(i int) uint16, fn func(idx int, buf *cellHashBuf) error) error {
 	// counting sort of cell indexes into height waves
 	waveEnds := make([]uint32, maxHeight+2)
 	for i := 0; i < n; i++ {
 		waveEnds[int(heightAt(i))+1]++
 	}
+	var widest int
 	for h := 1; h < len(waveEnds); h++ {
+		widest = max(widest, int(waveEnds[h]))
 		waveEnds[h] += waveEnds[h-1]
 	}
 	order := make([]uint32, n)
@@ -165,56 +204,74 @@ func runCellWavesParallel(n, maxHeight, workers int, heightAt func(i int) uint16
 		fill[h]++
 	}
 
+	workers = min(workers, widest/bocFinalizeMinCellsPerWorker)
+	if workers < 2 {
+		var buf cellHashBuf
+		for _, idx := range order {
+			if err := fn(int(idx), &buf); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Each worker keeps its hash buffer across heights. Finish a whole wave
+	// before starting any of its parents, even when the first error races
+	// another worker. The caller processes one batch itself.
+	bufs := make([]cellHashBuf, workers)
 	var failed atomic.Bool
-	var errOnce sync.Once
 	var firstErr error
+	process := func(batch []uint32, buf *cellHashBuf) {
+		for _, idx := range batch {
+			if failed.Load() {
+				return
+			}
+			if err := fn(int(idx), buf); err != nil {
+				if failed.CompareAndSwap(false, true) {
+					firstErr = err
+				}
+				return
+			}
+		}
+	}
+
+	batches := make(chan []uint32, workers-1)
+	var waveDone, workersDone sync.WaitGroup
+	workersDone.Add(workers - 1)
+	for i := 1; i < workers; i++ {
+		go func() {
+			defer workersDone.Done()
+			for batch := range batches {
+				process(batch, &bufs[i])
+				waveDone.Done()
+			}
+		}()
+	}
+	defer func() {
+		close(batches)
+		workersDone.Wait()
+	}()
 
 	for h := 0; h <= maxHeight; h++ {
 		wave := order[waveEnds[h]:waveEnds[h+1]]
-		if len(wave) < bocFinalizeWaveMinParallel {
-			for _, ci := range wave {
-				if err := fn(int(ci)); err != nil {
+		chunks := min(workers, len(wave)/bocFinalizeMinCellsPerWorker)
+		if chunks < 2 {
+			for _, idx := range wave {
+				if err := fn(int(idx), &bufs[0]); err != nil {
 					return err
 				}
 			}
 			continue
 		}
 
-		chunks := (len(wave) + bocFinalizeChunkSize - 1) / bocFinalizeChunkSize
-		waveWorkers := workers
-		if waveWorkers > chunks {
-			waveWorkers = chunks
+		waveDone.Add(chunks - 1)
+		for ; chunks > 1; chunks-- {
+			size := len(wave) / chunks
+			batches <- wave[:size]
+			wave = wave[size:]
 		}
-
-		var cursor atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(waveWorkers)
-		for w := 0; w < waveWorkers; w++ {
-			go func() {
-				defer wg.Done()
-				for !failed.Load() {
-					ck := int(cursor.Add(1) - 1)
-					if ck >= chunks {
-						return
-					}
-					lo := ck * bocFinalizeChunkSize
-					hi := lo + bocFinalizeChunkSize
-					if hi > len(wave) {
-						hi = len(wave)
-					}
-					for _, ci := range wave[lo:hi] {
-						if err := fn(int(ci)); err != nil {
-							errOnce.Do(func() {
-								firstErr = err
-							})
-							failed.Store(true)
-							return
-						}
-					}
-				}
-			}()
-		}
-		wg.Wait()
+		process(wave, &bufs[0])
+		waveDone.Wait()
 		if failed.Load() {
 			return firstErr
 		}

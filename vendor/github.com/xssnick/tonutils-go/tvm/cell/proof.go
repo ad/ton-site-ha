@@ -2,7 +2,6 @@ package cell
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 )
@@ -90,7 +89,14 @@ func (s *ProofSkeleton) Copy() *ProofSkeleton {
 // Deprecated: use NewMerkleProofBuilder with traced cell loads, or
 // Cell.CreateUsageProof with CellUsageTree.
 func (c *Cell) CreateProof(skeleton *ProofSkeleton) (*Cell, error) {
-	body, err := buildProofBody(c, skeleton, c.Level())
+	if c == nil {
+		return nil, fmt.Errorf("failed to generate Merkle proof: cell is nil")
+	}
+	if c.Level() != 0 {
+		return nil, fmt.Errorf("failed to generate Merkle proof: level is not 0")
+	}
+
+	body, err := buildProofBody(c, skeleton, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build proof for cell: %w", err)
 	}
@@ -206,6 +212,10 @@ func materializePrunedBranchBoundary(c *Cell) (*Cell, error) {
 // CreateMerkleProof wraps an already-built proof body into a MerkleProof
 // special cell.
 func CreateMerkleProof(body *Cell) (*Cell, error) {
+	if body == nil {
+		return nil, fmt.Errorf("failed to create Merkle proof: cell is nil")
+	}
+
 	builder := BeginCell()
 	if err := builder.StoreUInt(uint64(MerkleProofCellType), 8); err != nil {
 		return nil, fmt.Errorf("failed to store merkle proof type: %w", err)
@@ -227,12 +237,20 @@ func CheckProof(proof *Cell, hash []byte) error {
 	return err
 }
 
+// CheckProofVirtualized checks the same commitment as UnwrapProofVirtualized.
+// Virtualization is only needed when returning a view of the body.
 func CheckProofVirtualized(proof *Cell, hash []byte) error {
-	_, err := UnwrapProofVirtualized(proof, hash)
-	return err
+	return CheckProof(proof, hash)
 }
 
 func UnwrapProof(proof *Cell, hash []byte) (*Cell, error) {
+	if proof == nil {
+		return nil, fmt.Errorf("failed to unpack Merkle proof: cell is nil")
+	}
+	if proof.Level() != 0 {
+		return nil, fmt.Errorf("level of merkle proof must be zero")
+	}
+
 	if !proof.IsSpecial() || proof.RefsNum() != 1 || proof.BitsSize() != 280 ||
 		Type(proof.data[0]) != MerkleProofCellType {
 		return nil, fmt.Errorf("not a merkle proof cell")
@@ -272,6 +290,9 @@ func (c *Cell) getHash(level int) []byte {
 	if c.meta != nil && c.meta.viewLevel != 0 {
 		return c.meta.viewOf.getHash(min(level, int(c.meta.viewLevel-1)))
 	}
+	if c.flags&cellFlagLevelMaskMask == 0 {
+		return c.hash0[:]
+	}
 
 	levelMask := c.getLevelMask()
 	hashIndex := levelMask.Apply(level).getHashIndex()
@@ -290,13 +311,21 @@ func (c *Cell) getHash(level int) []byte {
 
 // calculateHashes - we are precalculating cell hashes during creation for safe read parallel access later
 func (c *Cell) calculateHashes() error {
+	var buf cellHashBuf
+	return c.calculateHashesWith(&buf)
+}
+
+// calculateHashesWith is calculateHashes with caller-owned preimage scratch,
+// so loops hashing many cells reuse one buffer instead of zeroing a new one
+// per cell.
+func (c *Cell) calculateHashesWith(buf *cellHashBuf) error {
 	c.clearVirtualization()
 
 	levelMask := c.getLevelMask()
 	typ := c.resolveType()
 	if levelMask.Mask == 0 && typ == OrdinaryCellType {
 		c.clearExtraHashes()
-		return c.calculateHashesOrdinary()
+		return c.calculateHashesOrdinary(buf)
 	}
 
 	totalHashCount := levelMask.getHashIndex() + 1
@@ -321,14 +350,16 @@ func (c *Cell) calculateHashes() error {
 	level := levelMask.GetLevel()
 	isMerkle := typ == MerkleProofCellType || typ == MerkleUpdateCellType
 	refCnt := c.refsCount()
-	var hashBuf [2 + maxCellDataBytes + (4 * depthSize) + (4 * hashSize)]byte
+	hashBuf := buf[:]
 
 	for levelIndex := 0; levelIndex <= level; levelIndex++ {
 		if !levelMask.IsSignificant(levelIndex) {
 			continue
 		}
 
-		if levelIndex < hashIndexOffset {
+		// A pruned mask can be sparse (for example 110), so payload hashes
+		// must be skipped by their dense index rather than by level number.
+		if hashIndex < hashIndexOffset {
 			hashIndex++
 			continue
 		}
@@ -379,7 +410,8 @@ func (c *Cell) calculateHashes() error {
 
 		off := hashIndex - hashIndexOffset
 		c.setDepthAt(off, depth)
-		sum := sha256.Sum256(hashBuf[:bufPos])
+		var sum Hash
+		sumSHA256Padded(&sum, hashBuf, bufPos)
 		c.setHashAt(off, sum[:])
 		hashIndex++
 	}
@@ -389,8 +421,8 @@ func (c *Cell) calculateHashes() error {
 
 // calculateHashesOrdinary is the fast path of calculateHashes for ordinary
 // cells with a zero level mask: a single level-0 hash and depth.
-func (c *Cell) calculateHashesOrdinary() error {
-	var hashBuf [2 + maxCellDataBytes + (4 * depthSize) + (4 * hashSize)]byte
+func (c *Cell) calculateHashesOrdinary(buf *cellHashBuf) error {
+	hashBuf := buf[:]
 	hashBuf[0], hashBuf[1] = c.descriptors(LevelMask{})
 	bufPos := 2 + c.SerializeBOCBodyTo(hashBuf[2:])
 
@@ -417,13 +449,16 @@ func (c *Cell) calculateHashesOrdinary() error {
 	}
 
 	c.depth0 = depth
-	c.hash0 = sha256.Sum256(hashBuf[:bufPos])
+	sumSHA256Padded(&c.hash0, hashBuf, bufPos)
 	return nil
 }
 
 func (c *Cell) getDepth(level int) uint16 {
 	if c.meta != nil && c.meta.viewLevel != 0 {
 		return c.meta.viewOf.getDepth(min(level, int(c.meta.viewLevel-1)))
+	}
+	if c.flags&cellFlagLevelMaskMask == 0 {
+		return c.depth0
 	}
 
 	levelMask := c.getLevelMask()

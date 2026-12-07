@@ -1,6 +1,7 @@
 package adnl
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -15,6 +16,27 @@ type NetManager interface {
 	CloseConnection(gate *Gateway)
 	WritePacket(gate *Gateway, p []byte, addr net.Addr) (n int, err error)
 	Close()
+}
+
+// Native readers can classify root datagrams while their UDP receive order
+// is still known. Established channels can then share the original worker
+// intake. GetReaderChan retains its single-queue contract for readers
+// initialized with InitConnection.
+type rootPacketManager interface {
+	initWithRootPackets(gate *Gateway, addr string, roots chan *UDPPacket) error
+}
+
+type gatewayPacketQueues struct {
+	identity []byte
+	packets  chan *UDPPacket
+	roots    chan *UDPPacket
+}
+
+func (q gatewayPacketQueues) destination(p *UDPPacket) chan *UDPPacket {
+	if q.roots != nil && p.n >= 32 && bytes.Equal(p.data[:32], q.identity) {
+		return q.roots
+	}
+	return q.packets
 }
 
 type SingleNetManager struct {
@@ -54,64 +76,50 @@ func (s *SingleNetManager) WritePacket(gate *Gateway, p []byte, addr net.Addr) (
 }
 
 func (s *SingleNetManager) InitConnection(gate *Gateway, addr string) error {
+	return s.initWithRootPackets(gate, addr, nil)
+}
+
+func (s *SingleNetManager) initWithRootPackets(gate *Gateway, addr string, roots chan *UDPPacket) error {
 	conn, err := s.connector(addr)
 	if err != nil {
 		return err
 	}
 	s.conn = conn
+	queues := gatewayPacketQueues{packets: s.udpBuf, roots: roots}
+	if roots != nil {
+		queues.identity = gate.id
+	}
 
-	go func() {
-		for {
-			p := s.bufPool.Get().(*UDPPacket)
-
-			n, addr, err := s.conn.ReadFrom(p.data)
-			if err != nil {
-				s.bufPool.Put(p)
-
-				select {
-				case <-s.globalCtx.Done():
-					return
-				default:
-				}
-
-				if Logger != nil {
-					Logger("failed to read packet:", err)
-				}
-				continue
-			}
-
-			if n < 64 {
-				s.bufPool.Put(p)
-
-				// too small packet
-				continue
-			}
-
-			p.from = addr
-			p.n = n
-			select {
-			case s.udpBuf <- p:
-			default:
-				s.bufPool.Put(p)
-			}
+	go readUDPPackets(s.globalCtx, conn, newPacketBatchConn(conn), &s.bufPool, func(p *UDPPacket) bool {
+		select {
+		case queues.destination(p) <- p:
+			return true
+		default:
+			return false
 		}
-	}()
+	})
 
 	return nil
 }
 
 func (s *SingleNetManager) Close() {
 	s.globalCtxCancel()
-	_ = s.conn.Close()
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
 }
 
 func (s *SingleNetManager) Free(p *UDPPacket) {
+	p.from = nil
+	p.n = 0
 	s.bufPool.Put(p)
 }
 
 func (s *SingleNetManager) CloseConnection(gate *Gateway) {
 	s.globalCtxCancel()
-	_ = s.conn.Close()
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
 }
 
 func (s *SingleNetManager) GetReaderChan(gate *Gateway) <-chan *UDPPacket {
@@ -151,57 +159,25 @@ func NewMultiNetReader(conn net.PacketConn) *MultiNetManager {
 		globalCtxCancel: globalCtxCancel,
 	}
 
-	go func() {
-		for {
-			p := m.bufPool.Get().(*UDPPacket)
-
-			n, addr, err := m.conn.ReadFrom(p.data)
-			if err != nil {
-				m.bufPool.Put(p)
-
-				select {
-				case <-m.globalCtx.Done():
-					return
-				default:
-				}
-
-				if Logger != nil {
-					Logger("failed to read packet from multi manager:", err)
-				}
-				continue
-			}
-
-			if n < 64 {
-				m.bufPool.Put(p)
-
-				// too small packet
-				continue
-			}
-
-			h := p.data[:32]
-			m.mx.RLock()
-			t := m.processors[*(*string)(unsafe.Pointer(&h))]
-			m.mx.RUnlock()
-			if t == nil {
-				m.bufPool.Put(p)
-
-				continue
-			}
-
-			p.from = addr
-			p.n = n
-			select {
-			case t <- p:
-			default:
-				m.bufPool.Put(p)
-			}
+	go readUDPPackets(m.globalCtx, conn, newPacketBatchConn(conn), &m.bufPool, func(p *UDPPacket) bool {
+		h := p.data[:32]
+		m.mx.RLock()
+		t := m.processors[*(*string)(unsafe.Pointer(&h))]
+		m.mx.RUnlock()
+		select {
+		case t <- p:
+			return true
+		default:
+			return false
 		}
-	}()
+	})
 
 	return m
 }
 
 func (m *MultiNetManager) Free(p *UDPPacket) {
+	p.from = nil
+	p.n = 0
 	m.bufPool.Put(p)
 }
 
@@ -218,12 +194,19 @@ func (m *MultiNetManager) GetReaderChan(gate *Gateway) <-chan *UDPPacket {
 }
 
 func (m *MultiNetManager) InitConnection(gate *Gateway, addr string) error {
+	return m.initWithRootPackets(gate, addr, nil)
+}
+
+func (m *MultiNetManager) initWithRootPackets(gate *Gateway, addr string, roots chan *UDPPacket) error {
 	m.mx.Lock()
 	defer m.mx.Unlock()
 
 	chPackets := make(chan *UDPPacket, PacketsBufferSize)
 	m.src[gate] = chPackets
-	m.processors[string(gate.GetID())] = chPackets
+	if roots == nil {
+		roots = chPackets
+	}
+	m.processors[string(gate.id)] = roots
 
 	gate.setupChannelCallbacks(func(ch *Channel) {
 		m.mx.Lock()
